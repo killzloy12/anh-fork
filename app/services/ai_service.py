@@ -1,298 +1,190 @@
 #!/usr/bin/env python3
-"""
-🧠 AI SERVICE v2.0
-🤖 Продвинутый AI сервис с поддержкой GPT-4 и Claude-3
+"""Async helpers for generating AI powered replies."""
 
-Интеграция с OpenAI и Anthropic API для генерации умных ответов
-"""
+from __future__ import annotations
 
-import logging
 import asyncio
-import json
-from datetime import datetime, timedelta
-from typing import Dict, Any, Optional, List
+import logging
+from datetime import date
+from typing import Dict, List, Optional, Sequence
+
 import aiohttp
-from cachetools import TTLCache
+
 
 logger = logging.getLogger(__name__)
 
 
 class AIService:
-    """🧠 Сервис искусственного интеллекта"""
-    
-    def __init__(self, config):
-        self.config = config
-        self.ai_config = config.ai
-        
-        # Кэш ответов
-        self.response_cache = TTLCache(maxsize=100, ttl=3600)  # 1 час
-        
-        # Счетчики лимитов
-        self.daily_usage = {}
-        self.user_usage = {}
-        
-        # Доступные модели
-        self.openai_models = [
-            'gpt-4o-mini', 'gpt-4o', 'gpt-4-turbo', 'gpt-3.5-turbo'
-        ]
-        
-        self.anthropic_models = [
-            'claude-3-5-sonnet-20241022', 'claude-3-haiku-20240307', 'claude-3-opus-20240229'
-        ]
-        
-        logger.info("🧠 AI Service инициализирован")
-    
-    async def generate_response(self, prompt: str, user_id: int = None, 
-                              context: Dict = None) -> Optional[str]:
-        """🎯 Генерация ответа от AI"""
-        
-        try:
-            # Проверяем лимиты
-            if not self._check_limits(user_id):
-                return "❌ Превышен лимит запросов к AI. Попробуйте позже."
-            
-            # Проверяем кэш
-            cache_key = self._generate_cache_key(prompt, context)
-            if cache_key in self.response_cache:
-                logger.debug("📋 Ответ получен из кэша")
-                return self.response_cache[cache_key]
-            
-            # Подготавливаем промпт с контекстом
-            enhanced_prompt = self._enhance_prompt(prompt, context)
-            
-            # Генерируем ответ
+    """Thin client for OpenAI and Anthropic chat completions."""
+
+    def __init__(self, config) -> None:
+        self._config = config.ai
+        self._session: Optional[aiohttp.ClientSession] = None
+        self._lock = asyncio.Lock()
+        self._daily_usage = 0
+        self._user_usage: Dict[int, int] = {}
+        self._usage_date = date.today()
+
+    async def initialize(self) -> None:
+        if self._session is None:
+            timeout = aiohttp.ClientTimeout(total=30)
+            self._session = aiohttp.ClientSession(timeout=timeout)
+
+    async def close(self) -> None:
+        if self._session:
+            await self._session.close()
+            self._session = None
+
+    async def generate_reply(
+        self,
+        chat_id: int,
+        user_id: int,
+        user_message: str,
+        persona: Optional[str],
+        context: Sequence[Dict[str, str]],
+    ) -> Optional[str]:
+        has_openai = bool(self._config.openai_api_key)
+        has_anthropic = bool(self._config.anthropic_api_key)
+        if not (has_openai or has_anthropic):
+            return None
+
+        if not await self._within_limits(user_id):
+            logger.warning("AI daily limit reached, fallback to contextual reply")
+            return None
+
+        await self.initialize()
+        assert self._session is not None
+
+        system_prompt = self._build_system_prompt(persona)
+        messages = self._build_messages(system_prompt, context, user_message)
+
+        if has_openai:
+            response = await self._call_openai(messages)
+        elif has_anthropic:
+            response = await self._call_anthropic(system_prompt, context, user_message)
+        else:
             response = None
-            
-            # Пробуем OpenAI
-            if self.ai_config.openai_api_key:
-                response = await self._call_openai(enhanced_prompt)
-            
-            # Если OpenAI не сработал, пробуем Anthropic
-            if not response and self.ai_config.anthropic_api_key:
-                response = await self._call_anthropic(enhanced_prompt)
-            
-            if not response:
-                return "❌ AI сервисы временно недоступны. Проверьте настройки API ключей."
-            
-            # Сохраняем в кэш
-            self.response_cache[cache_key] = response
-            
-            # Учитываем использование
-            self._track_usage(user_id)
-            
+
+        if response:
+            await self._increment_usage(user_id)
             return response
-            
-        except Exception as e:
-            logger.error(f"❌ Ошибка генерации ответа: {e}")
-            return "❌ Произошла ошибка при обращении к AI. Попробуйте позже."
-    
-    async def _call_openai(self, prompt: str) -> Optional[str]:
-        """🔵 Вызов OpenAI API"""
-        
-        try:
-            url = "https://api.openai.com/v1/chat/completions"
-            headers = {
-                "Authorization": f"Bearer {self.ai_config.openai_api_key}",
-                "Content-Type": "application/json"
-            }
-            
-            data = {
-                "model": self.ai_config.default_model,
-                "messages": [
-                    {
-                        "role": "system", 
-                        "content": "Ты - продвинутый AI помощник в Telegram боте Enhanced Telegram Bot v2.0. Отвечай полезно, дружелюбно и информативно. Используй эмодзи для украшения ответов."
-                    },
-                    {"role": "user", "content": prompt}
-                ],
-                "max_tokens": self.ai_config.max_tokens,
-                "temperature": self.ai_config.temperature
-            }
-            
-            async with aiohttp.ClientSession() as session:
-                async with session.post(url, headers=headers, json=data, timeout=30) as resp:
-                    if resp.status == 200:
-                        result = await resp.json()
-                        return result['choices'][0]['message']['content'].strip()
-                    else:
-                        logger.error(f"OpenAI API ошибка {resp.status}: {await resp.text()}")
-                        return None
-                        
-        except Exception as e:
-            logger.error(f"❌ Ошибка вызова OpenAI: {e}")
-            return None
-    
-    async def _call_anthropic(self, prompt: str) -> Optional[str]:
-        """🟠 Вызов Anthropic Claude API"""
-        
-        try:
-            url = "https://api.anthropic.com/v1/messages"
-            headers = {
-                "x-api-key": self.ai_config.anthropic_api_key,
-                "Content-Type": "application/json",
-                "anthropic-version": "2023-06-01"
-            }
-            
-            # Определяем модель Claude
-            model = "claude-3-5-sonnet-20241022"
-            if "haiku" in self.ai_config.default_model.lower():
-                model = "claude-3-haiku-20240307"
-            elif "opus" in self.ai_config.default_model.lower():
-                model = "claude-3-opus-20240229"
-            
-            data = {
-                "model": model,
-                "max_tokens": self.ai_config.max_tokens,
-                "temperature": self.ai_config.temperature,
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": f"Ты - продвинутый AI помощник в Telegram боте Enhanced Telegram Bot v2.0. Отвечай полезно, дружелюбно и информативно. Используй эмодзи для украшения ответов.\n\nВопрос: {prompt}"
-                    }
-                ]
-            }
-            
-            async with aiohttp.ClientSession() as session:
-                async with session.post(url, headers=headers, json=data, timeout=30) as resp:
-                    if resp.status == 200:
-                        result = await resp.json()
-                        return result['content'][0]['text'].strip()
-                    else:
-                        logger.error(f"Anthropic API ошибка {resp.status}: {await resp.text()}")
-                        return None
-                        
-        except Exception as e:
-            logger.error(f"❌ Ошибка вызова Anthropic: {e}")
-            return None
-    
-    def _enhance_prompt(self, prompt: str, context: Dict = None) -> str:
-        """💡 Улучшение промпта с контекстом"""
-        
-        try:
-            enhanced = prompt
-            
-            if context:
-                # Добавляем информацию о пользователе
-                behavior_analysis = context.get('behavior_analysis', {})
-                if behavior_analysis:
-                    user_type = behavior_analysis.get('user_type', 'regular_user')
-                    communication_style = behavior_analysis.get('communication_style', 'neutral')
-                    
-                    enhanced += f"\n\n[Контекст: пользователь типа '{user_type}', стиль общения '{communication_style}']"
-                
-                # Добавляем историю диалога
-                memory = context.get('memory', [])
-                if memory:
-                    recent_memory = memory[-6:]  # Последние 3 обмена
-                    memory_text = "\n".join(recent_memory)
-                    enhanced = f"Контекст диалога:\n{memory_text}\n\nТекущий вопрос: {prompt}"
-            
-            return enhanced
-            
-        except Exception as e:
-            logger.error(f"❌ Ошибка улучшения промпта: {e}")
-            return prompt
-    
-    def _generate_cache_key(self, prompt: str, context: Dict = None) -> str:
-        """🔑 Генерация ключа для кэша"""
-        
-        try:
-            # Создаем ключ на основе промпта и контекста
-            key_parts = [prompt[:100]]  # Первые 100 символов промпта
-            
-            if context:
-                behavior = context.get('behavior_analysis', {})
-                if behavior:
-                    key_parts.append(behavior.get('user_type', ''))
-                    key_parts.append(behavior.get('communication_style', ''))
-            
-            return "|".join(key_parts)
-            
-        except Exception:
-            return prompt[:50]
-    
-    def _check_limits(self, user_id: int = None) -> bool:
-        """🚦 Проверка лимитов использования"""
-        
-        try:
-            today = datetime.now().date()
-            
-            # Проверяем дневной лимит
-            daily_count = self.daily_usage.get(today, 0)
-            if daily_count >= self.ai_config.daily_limit:
+
+        return None
+
+    async def _within_limits(self, user_id: int) -> bool:
+        async with self._lock:
+            today = date.today()
+            if today != self._usage_date:
+                self._usage_date = today
+                self._daily_usage = 0
+                self._user_usage.clear()
+
+            if self._daily_usage >= self._config.daily_limit:
                 return False
-            
-            # Проверяем лимит пользователя
-            if user_id:
-                user_today_key = f"{user_id}_{today}"
-                user_count = self.user_usage.get(user_today_key, 0)
-                if user_count >= self.ai_config.user_limit:
-                    return False
-            
+
+            user_requests = self._user_usage.get(user_id, 0)
+            if user_requests >= self._config.user_limit:
+                return False
+
             return True
-            
-        except Exception as e:
-            logger.error(f"❌ Ошибка проверки лимитов: {e}")
-            return True  # Разрешаем в случае ошибки
-    
-    def _track_usage(self, user_id: int = None):
-        """📊 Отслеживание использования"""
-        
+
+    async def _increment_usage(self, user_id: int) -> None:
+        async with self._lock:
+            self._daily_usage += 1
+            self._user_usage[user_id] = self._user_usage.get(user_id, 0) + 1
+
+    def _build_system_prompt(self, persona: Optional[str]) -> str:
+        if persona:
+            return (
+                "Ты — продвинутый Telegram ассистент, говорящий на русском языке. "
+                "Поддерживай стиль и характер, описанный ниже, и отвечай лаконично.\n\n"
+                f"Описание персонажа: {persona}"
+            )
+        return (
+            "Ты — дружелюбный Telegram ассистент. Отвечай по существу, учитывая "
+            "предыдущий контекст беседы и помогая пользователю."
+        )
+
+    def _build_messages(
+        self,
+        system_prompt: str,
+        context: Sequence[Dict[str, str]],
+        user_message: str,
+    ) -> List[Dict[str, str]]:
+        messages: List[Dict[str, str]] = [{"role": "system", "content": system_prompt}]
+        for item in context:
+            if item.get("role") in {"user", "bot"}:
+                role = "assistant" if item["role"] == "bot" else "user"
+                messages.append({"role": role, "content": item.get("content", "")})
+        messages.append({"role": "user", "content": user_message})
+        return messages
+
+    async def _call_openai(self, messages: Sequence[Dict[str, str]]) -> Optional[str]:
+        assert self._session is not None
+        url = "https://api.openai.com/v1/chat/completions"
+        payload = {
+            "model": self._config.default_model,
+            "temperature": self._config.temperature,
+            "max_tokens": self._config.max_tokens,
+            "messages": list(messages),
+        }
+        headers = {
+            "Authorization": f"Bearer {self._config.openai_api_key}",
+            "Content-Type": "application/json",
+        }
         try:
-            today = datetime.now().date()
-            
-            # Увеличиваем дневной счетчик
-            self.daily_usage[today] = self.daily_usage.get(today, 0) + 1
-            
-            # Увеличиваем счетчик пользователя
-            if user_id:
-                user_today_key = f"{user_id}_{today}"
-                self.user_usage[user_today_key] = self.user_usage.get(user_today_key, 0) + 1
-            
-            # Очищаем старые записи
-            self._cleanup_old_usage()
-            
-        except Exception as e:
-            logger.error(f"❌ Ошибка отслеживания использования: {e}")
-    
-    def _cleanup_old_usage(self):
-        """🧹 Очистка старых данных об использовании"""
-        
+            async with self._session.post(url, json=payload, headers=headers) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    choices = data.get("choices") or []
+                    if choices:
+                        message = choices[0].get("message", {})
+                        return message.get("content")
+                else:
+                    logger.error("OpenAI API error: %s", await resp.text())
+        except Exception as error:  # noqa: BLE001
+            logger.error("OpenAI request failed: %s", error)
+        return None
+
+    async def _call_anthropic(
+        self,
+        system_prompt: str,
+        context: Sequence[Dict[str, str]],
+        user_message: str,
+    ) -> Optional[str]:
+        assert self._session is not None
+        url = "https://api.anthropic.com/v1/messages"
+        messages: List[Dict[str, str]] = []
+        for item in context:
+            role = "assistant" if item.get("role") == "bot" else "user"
+            messages.append({"role": role, "content": item.get("content", "")})
+        messages.append({"role": "user", "content": user_message})
+        payload = {
+            "model": "claude-3-haiku-20240307",
+            "max_tokens": self._config.max_tokens,
+            "temperature": self._config.temperature,
+            "system": system_prompt,
+            "messages": messages,
+        }
+        headers = {
+            "x-api-key": self._config.anthropic_api_key,
+            "anthropic-version": "2023-06-01",
+            "Content-Type": "application/json",
+        }
         try:
-            today = datetime.now().date()
-            yesterday = today - timedelta(days=1)
-            
-            # Удаляем старые дневные записи
-            to_remove = [date for date in self.daily_usage.keys() if date < yesterday]
-            for date in to_remove:
-                del self.daily_usage[date]
-            
-            # Удаляем старые пользовательские записи
-            to_remove = [key for key in self.user_usage.keys() if yesterday.isoformat() not in key and today.isoformat() not in key]
-            for key in to_remove:
-                del self.user_usage[key]
-                
-        except Exception as e:
-            logger.error(f"❌ Ошибка очистки старых данных: {e}")
-    
-    def get_usage_stats(self) -> Dict[str, Any]:
-        """📊 Статистика использования"""
-        
-        try:
-            today = datetime.now().date()
-            
-            return {
-                'daily_usage': self.daily_usage.get(today, 0),
-                'daily_limit': self.ai_config.daily_limit,
-                'cache_size': len(self.response_cache),
-                'openai_available': bool(self.ai_config.openai_api_key),
-                'anthropic_available': bool(self.ai_config.anthropic_api_key),
-                'default_model': self.ai_config.default_model
-            }
-            
-        except Exception as e:
-            logger.error(f"❌ Ошибка получения статистики: {e}")
-            return {}
+            async with self._session.post(url, json=payload, headers=headers) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    content = data.get("content") or []
+                    if content:
+                        text_block = content[0]
+                        if isinstance(text_block, dict):
+                            return text_block.get("text")
+                else:
+                    logger.error("Anthropic API error: %s", await resp.text())
+        except Exception as error:  # noqa: BLE001
+            logger.error("Anthropic request failed: %s", error)
+        return None
 
 
 __all__ = ["AIService"]
