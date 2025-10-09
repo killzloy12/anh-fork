@@ -1,360 +1,333 @@
 #!/usr/bin/env python3
-"""
-📊 ANALYTICS SERVICE v2.0
-📈 Продвинутый сервис аналитики и метрик
+"""Analytics and karma tracking helpers."""
 
-Анализ поведения пользователей, статистика использования и инсайты
-"""
+from __future__ import annotations
 
-import logging
 import asyncio
-import json
+import csv
 from datetime import datetime, timedelta
-from typing import Dict, Any, List, Optional, Tuple
-from collections import defaultdict, Counter
+from pathlib import Path
+from typing import Dict, List, Optional
 
-logger = logging.getLogger(__name__)
+import aiosqlite
 
 
 class AnalyticsService:
-    """📊 Сервис аналитики"""
-    
-    def __init__(self, db_service):
-        self.db = db_service
-        
-        # Кэш метрик
-        self.metrics_cache = {}
-        self.cache_ttl = {}
-        
-        # Конфигурация аналитики
-        self.config = {
-            'cache_duration_minutes': 15,
-            'top_users_limit': 10,
-            'activity_days_range': 30,
-            'insights_limit': 5
-        }
-        
-        logger.info("📊 Analytics Service инициализирован")
-    
-    async def track_user_activity(self, user_id: int, chat_id: int, 
-                                activity_type: str, metadata: Dict = None) -> bool:
-        """📋 Отслеживание активности пользователя"""
-        
-        try:
-            # Записываем событие в базу данных
-            success = await self.db.track_event(
-                user_id, chat_id, activity_type, metadata
+    """Tracks user activity, karma, and provides export utilities."""
+
+    def __init__(self, db_path: str = "data/bot.db") -> None:
+        self._db_path = db_path
+        self._connection: Optional[aiosqlite.Connection] = None
+        self._lock = asyncio.Lock()
+
+    async def initialize(self) -> None:
+        if self._connection:
+            return
+
+        self._connection = await aiosqlite.connect(self._db_path)
+        self._connection.row_factory = aiosqlite.Row
+        await self._connection.execute("PRAGMA foreign_keys=ON")
+        await self._create_tables()
+
+    async def close(self) -> None:
+        if self._connection:
+            await self._connection.close()
+            self._connection = None
+
+    async def record_message(
+        self,
+        chat_id: int,
+        chat_title: Optional[str],
+        user_id: int,
+        username: Optional[str],
+        message_text: str,
+    ) -> None:
+        await self._ensure_connection()
+        now = datetime.utcnow().isoformat()
+        normalized_username = username or "Unknown"
+        chat_name = chat_title or "Private Chat"
+        karma_delta = self._calculate_karma_delta(message_text)
+
+        async with self._lock:
+            await self._connection.execute(
+                """
+                INSERT INTO message_logs(chat_id, user_id, username, message_text, created_at)
+                VALUES(?, ?, ?, ?, ?)
+                """,
+                (chat_id, user_id, normalized_username, message_text, now),
             )
-            
-            if success:
-                # Очищаем кэш для этого пользователя
-                self._invalidate_user_cache(user_id)
-                
-                logger.debug(f"📊 Отслежена активность: {activity_type} для пользователя {user_id}")
-            
-            return success
-            
-        except Exception as e:
-            logger.error(f"❌ Ошибка отслеживания активности: {e}")
-            return False
-    
-    async def get_user_analytics(self, user_id: int) -> Dict[str, Any]:
-        """👤 Получение аналитики пользователя"""
-        
-        try:
-            # Проверяем кэш
-            cache_key = f"user_analytics_{user_id}"
-            cached_data = self._get_from_cache(cache_key)
-            if cached_data:
-                return cached_data
-            
-            # Получаем базовую статистику
-            user_stats = await self.db.get_user_stats(user_id)
-            
-            # Анализируем активность
-            activity_analysis = await self._analyze_user_activity(user_id)
-            
-            # Генерируем инсайты
-            insights = await self._generate_user_insights(user_id, user_stats, activity_analysis)
-            
-            analytics = {
-                'user_id': user_id,
-                'basic_stats': user_stats.get('base_stats', {}),
-                'activity_analysis': activity_analysis,
-                'insights': insights,
-                'generated_at': datetime.now().isoformat()
-            }
-            
-            # Сохраняем в кэш
-            self._save_to_cache(cache_key, analytics)
-            
-            return analytics
-            
-        except Exception as e:
-            logger.error(f"❌ Ошибка получения аналитики пользователя: {e}")
-            return {'error': str(e)}
-    
-    async def _analyze_user_activity(self, user_id: int) -> Dict[str, Any]:
-        """🔍 Анализ активности пользователя"""
-        
-        try:
-            # В реальной реализации это был бы сложный анализ событий из БД
-            # Для демонстрации возвращаем структурированные данные
-            
-            analysis = {
-                'activity_level': 'moderate',
-                'most_active_time': 'evening',
-                'communication_frequency': 'regular',
-                'engagement_score': 0.75,
-                'preferred_features': ['basic_chat', 'commands'],
-                'activity_trend': 'stable'
-            }
-            
-            # Определяем уровень активности
-            message_count = 10  # Заглушка - в реальности из БД
-            
-            if message_count >= 100:
-                analysis['activity_level'] = 'high'
-                analysis['engagement_score'] = 0.9
-            elif message_count >= 50:
-                analysis['activity_level'] = 'moderate'
-                analysis['engagement_score'] = 0.7
-            elif message_count >= 10:
-                analysis['activity_level'] = 'low'
-                analysis['engagement_score'] = 0.5
-            else:
-                analysis['activity_level'] = 'minimal'
-                analysis['engagement_score'] = 0.3
-            
-            return analysis
-            
-        except Exception as e:
-            logger.error(f"❌ Ошибка анализа активности: {e}")
-            return {'activity_level': 'unknown', 'engagement_score': 0.5}
-    
-    async def _generate_user_insights(self, user_id: int, stats: Dict, 
-                                    analysis: Dict) -> List[str]:
-        """💡 Генерация инсайтов для пользователя"""
-        
-        try:
-            insights = []
-            
-            activity_level = analysis.get('activity_level', 'unknown')
-            engagement_score = analysis.get('engagement_score', 0.5)
-            message_count = stats.get('base_stats', {}).get('message_count', 0)
-            
-            # Инсайты по активности
-            if activity_level == 'high':
-                insights.append("🔥 Вы очень активный пользователь! Продолжайте в том же духе.")
-            elif activity_level == 'moderate':
-                insights.append("👍 У вас стабильная активность в боте.")
-            elif activity_level == 'low':
-                insights.append("📈 Попробуйте изучить больше возможностей бота!")
-            
-            # Инсайты по вовлеченности
-            if engagement_score >= 0.8:
-                insights.append("⭐ Высокий уровень вовлеченности - вы знаете как пользоваться ботом!")
-            elif engagement_score >= 0.6:
-                insights.append("👌 Хороший уровень взаимодействия с ботом.")
-            else:
-                insights.append("💡 Есть возможности для улучшения взаимодействия с ботом.")
-            
-            # Инсайты по сообщениям
-            if message_count > 0:
-                avg_length = stats.get('base_stats', {}).get('avg_message_length', 0)
-                if avg_length > 50:
-                    insights.append("📝 Вы пишете подробные сообщения - это помогает боту лучше понимать вас.")
-                elif avg_length > 20:
-                    insights.append("✍️ Оптимальная длина сообщений для эффективного общения.")
-                else:
-                    insights.append("💬 Краткие сообщения - иногда полезно добавить больше деталей.")
-            
-            # Рекомендации
-            preferred_features = analysis.get('preferred_features', [])
-            if 'ai_chat' not in preferred_features:
-                insights.append("🤖 Попробуйте команду /ai для умного общения!")
-            
-            if 'crypto' not in preferred_features:
-                insights.append("₿ Используйте /crypto для отслеживания криптовалют!")
-            
-            return insights[:self.config['insights_limit']]
-            
-        except Exception as e:
-            logger.error(f"❌ Ошибка генерации инсайтов: {e}")
-            return ["💡 Продолжайте использовать бота для получения персональных рекомендаций!"]
-    
-    async def get_global_analytics(self) -> Dict[str, Any]:
-        """🌍 Глобальная аналитика бота"""
-        
-        try:
-            cache_key = "global_analytics"
-            cached_data = self._get_from_cache(cache_key)
-            if cached_data:
-                return cached_data
-            
-            # В реальной реализации это были бы запросы к БД
-            global_stats = {
-                'total_users': 150,
-                'active_users_today': 25,
-                'total_messages': 5420,
-                'messages_today': 180,
-                'top_commands': [
-                    {'command': '/start', 'usage': 120},
-                    {'command': '/help', 'usage': 85},
-                    {'command': '/ai', 'usage': 60},
-                    {'command': '/crypto', 'usage': 45},
-                    {'command': '/stats', 'usage': 30}
-                ],
-                'user_engagement': {
-                    'high': 20,
-                    'moderate': 65,
-                    'low': 40,
-                    'minimal': 25
-                },
-                'growth_metrics': {
-                    'new_users_today': 5,
-                    'returning_users': 20,
-                    'user_retention_rate': 0.68
-                },
-                'feature_usage': {
-                    'ai_service': 180,
-                    'crypto_service': 120,
-                    'analytics': 50,
-                    'basic_commands': 380
-                }
-            }
-            
-            # Сохраняем в кэш
-            self._save_to_cache(cache_key, global_stats)
-            
-            return global_stats
-            
-        except Exception as e:
-            logger.error(f"❌ Ошибка получения глобальной аналитики: {e}")
-            return {'error': str(e)}
-    
-    async def get_chat_analytics(self, chat_id: int) -> Dict[str, Any]:
-        """💬 Аналитика чата"""
-        
-        try:
-            cache_key = f"chat_analytics_{chat_id}"
-            cached_data = self._get_from_cache(cache_key)
-            if cached_data:
-                return cached_data
-            
-            # В реальной реализации это были бы запросы к БД
-            chat_stats = {
-                'chat_id': chat_id,
-                'total_messages': 420,
-                'unique_users': 15,
-                'messages_today': 35,
-                'most_active_users': [
-                    {'user_id': 123, 'message_count': 85, 'name': 'Пользователь1'},
-                    {'user_id': 456, 'message_count': 72, 'name': 'Пользователь2'},
-                    {'user_id': 789, 'message_count': 58, 'name': 'Пользователь3'}
-                ],
-                'activity_by_hour': self._generate_hourly_activity(),
-                'top_words': [
-                    'привет', 'спасибо', 'бот', 'помощь', 'хорошо'
-                ],
-                'average_message_length': 25.5,
-                'chat_health_score': 0.82
-            }
-            
-            self._save_to_cache(cache_key, chat_stats)
-            
-            return chat_stats
-            
-        except Exception as e:
-            logger.error(f"❌ Ошибка получения аналитики чата: {e}")
-            return {'error': str(e)}
-    
-    def _generate_hourly_activity(self) -> Dict[int, int]:
-        """⏰ Генерация почасовой активности (заглушка)"""
-        
-        import random
-        
-        hourly_activity = {}
-        for hour in range(24):
-            # Моделируем реальную активность
-            if 9 <= hour <= 12:  # Утренний пик
-                activity = random.randint(15, 25)
-            elif 14 <= hour <= 18:  # Дневной пик
-                activity = random.randint(20, 35)
-            elif 19 <= hour <= 23:  # Вечерний пик
-                activity = random.randint(25, 40)
-            else:  # Ночь
-                activity = random.randint(2, 8)
-            
-            hourly_activity[hour] = activity
-        
-        return hourly_activity
-    
-    def _get_from_cache(self, key: str) -> Optional[Dict]:
-        """📋 Получение данных из кэша"""
-        
-        try:
-            if key in self.metrics_cache:
-                cache_time = self.cache_ttl.get(key)
-                if cache_time and datetime.now() < cache_time:
-                    return self.metrics_cache[key]
-                else:
-                    # Кэш истек
-                    del self.metrics_cache[key]
-                    if key in self.cache_ttl:
-                        del self.cache_ttl[key]
-            
-            return None
-            
-        except Exception as e:
-            logger.error(f"❌ Ошибка чтения кэша: {e}")
-            return None
-    
-    def _save_to_cache(self, key: str, data: Dict):
-        """💾 Сохранение данных в кэш"""
-        
-        try:
-            self.metrics_cache[key] = data
-            self.cache_ttl[key] = datetime.now() + timedelta(
-                minutes=self.config['cache_duration_minutes']
+
+            await self._connection.execute(
+                """
+                INSERT OR IGNORE INTO chat_stats(
+                    chat_id, title, total_messages, unique_users, first_message_at, last_message_at
+                ) VALUES(?, ?, 0, 0, ?, ?)
+                """,
+                (chat_id, chat_name, now, now),
             )
-            
-            # Ограничиваем размер кэша
-            if len(self.metrics_cache) > 100:
-                oldest_key = min(self.cache_ttl.keys(), key=lambda k: self.cache_ttl[k])
-                del self.metrics_cache[oldest_key]
-                del self.cache_ttl[oldest_key]
-                
-        except Exception as e:
-            logger.error(f"❌ Ошибка сохранения в кэш: {e}")
-    
-    def _invalidate_user_cache(self, user_id: int):
-        """🗑️ Очистка кэша пользователя"""
-        
-        try:
-            keys_to_remove = [
-                key for key in self.metrics_cache.keys() 
-                if f"user_analytics_{user_id}" in key
-            ]
-            
-            for key in keys_to_remove:
-                if key in self.metrics_cache:
-                    del self.metrics_cache[key]
-                if key in self.cache_ttl:
-                    del self.cache_ttl[key]
-                    
-        except Exception as e:
-            logger.error(f"❌ Ошибка очистки кэша: {e}")
-    
-    def get_service_stats(self) -> Dict[str, Any]:
-        """📊 Статистика сервиса аналитики"""
-        
+
+            await self._connection.execute(
+                "UPDATE chat_stats SET title = ?, total_messages = total_messages + 1, last_message_at = ? WHERE chat_id = ?",
+                (chat_name, now, chat_id),
+            )
+
+            cursor = await self._connection.execute(
+                "INSERT OR IGNORE INTO chat_user_stats(chat_id, user_id, total_messages, last_message_at) VALUES(?, ?, 0, ?)",
+                (chat_id, user_id, now),
+            )
+            new_participant = cursor.rowcount > 0
+
+            await self._connection.execute(
+                "UPDATE chat_user_stats SET total_messages = total_messages + 1, last_message_at = ? WHERE chat_id = ? AND user_id = ?",
+                (now, chat_id, user_id),
+            )
+
+            if new_participant:
+                await self._connection.execute(
+                    "UPDATE chat_stats SET unique_users = unique_users + 1 WHERE chat_id = ?",
+                    (chat_id,),
+                )
+
+            await self._connection.execute(
+                """
+                INSERT INTO user_stats(user_id, username, total_messages, karma, first_message_at, last_message_at, last_chat_id)
+                VALUES(?, ?, 1, ?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    username = excluded.username,
+                    total_messages = user_stats.total_messages + 1,
+                    karma = user_stats.karma + ?,
+                    last_message_at = excluded.last_message_at,
+                    last_chat_id = excluded.last_chat_id
+                """,
+                (
+                    user_id,
+                    normalized_username,
+                    karma_delta,
+                    now,
+                    now,
+                    chat_id,
+                    karma_delta,
+                ),
+            )
+
+            await self._connection.commit()
+
+    async def get_user_karma(self, user_id: int) -> Optional[Dict[str, object]]:
+        await self._ensure_connection()
+        query = "SELECT username, karma, total_messages, last_message_at FROM user_stats WHERE user_id = ?"
+        cursor = await self._connection.execute(query, (user_id,))
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+
+        level = self._determine_level(row["karma"])
+        rank = await self._determine_rank(user_id)
         return {
-            'cache_size': len(self.metrics_cache),
-            'cached_items': list(self.metrics_cache.keys()),
-            'cache_hit_ratio': 0.75,  # В реальной реализации это был бы реальный расчет
-            'service_status': 'active'
+            "username": row["username"],
+            "karma": row["karma"],
+            "messages": row["total_messages"],
+            "last_message_at": row["last_message_at"],
+            "level": level,
+            "rank": rank,
         }
+
+    async def get_top_karma(self, limit: int = 10) -> List[Dict[str, object]]:
+        await self._ensure_connection()
+        query = """
+            SELECT user_id, username, karma, total_messages
+            FROM user_stats
+            ORDER BY karma DESC, total_messages DESC
+            LIMIT ?
+        """
+        cursor = await self._connection.execute(query, (limit,))
+        rows = await cursor.fetchall()
+        results: List[Dict[str, object]] = []
+        for idx, row in enumerate(rows, start=1):
+            level = self._determine_level(row["karma"])
+            results.append(
+                {
+                    "position": idx,
+                    "user_id": row["user_id"],
+                    "username": row["username"],
+                    "karma": row["karma"],
+                    "messages": row["total_messages"],
+                    "level": level,
+                }
+            )
+        return results
+
+    async def get_chat_stats(self, chat_id: int) -> Optional[Dict[str, object]]:
+        await self._ensure_connection()
+        cursor = await self._connection.execute(
+            "SELECT title, total_messages, unique_users, first_message_at, last_message_at FROM chat_stats WHERE chat_id = ?",
+            (chat_id,),
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+
+        day_ago = (datetime.utcnow() - timedelta(days=1)).isoformat()
+        cursor = await self._connection.execute(
+            "SELECT COUNT(*) FROM message_logs WHERE chat_id = ? AND created_at >= ?",
+            (chat_id, day_ago),
+        )
+        messages_24h = (await cursor.fetchone())[0]
+
+        return {
+            "title": row["title"],
+            "total_messages": row["total_messages"],
+            "unique_users": row["unique_users"],
+            "first_message_at": row["first_message_at"],
+            "last_message_at": row["last_message_at"],
+            "messages_24h": messages_24h,
+        }
+
+    async def get_user_stats(self, user_id: int) -> Optional[Dict[str, object]]:
+        await self._ensure_connection()
+        cursor = await self._connection.execute(
+            """
+            SELECT user_id, username, total_messages, karma, first_message_at, last_message_at, last_chat_id
+            FROM user_stats
+            WHERE user_id = ?
+            """,
+            (user_id,),
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+
+        level = self._determine_level(row["karma"])
+        return {
+            "user_id": row["user_id"],
+            "username": row["username"],
+            "total_messages": row["total_messages"],
+            "karma": row["karma"],
+            "first_message_at": row["first_message_at"],
+            "last_message_at": row["last_message_at"],
+            "last_chat_id": row["last_chat_id"],
+            "level": level,
+        }
+
+    async def export_chat_statistics(self, chat_id: int, directory: Path = Path("data/exports")) -> Optional[Path]:
+        await self._ensure_connection()
+        directory.mkdir(parents=True, exist_ok=True)
+        filename = directory / f"chat_{chat_id}_stats.csv"
+
+        cursor = await self._connection.execute(
+            """
+            SELECT cus.user_id, us.username, cus.total_messages, us.karma
+            FROM chat_user_stats AS cus
+            LEFT JOIN user_stats AS us ON us.user_id = cus.user_id
+            WHERE cus.chat_id = ?
+            ORDER BY cus.total_messages DESC
+            """,
+            (chat_id,),
+        )
+        rows = await cursor.fetchall()
+        if not rows:
+            return None
+
+        with filename.open("w", encoding="utf-8", newline="") as csvfile:
+            writer = csv.writer(csvfile)
+            writer.writerow(["user_id", "username", "messages", "karma"])
+            for row in rows:
+                writer.writerow([row["user_id"], row["username"], row["total_messages"], row["karma"]])
+
+        return filename
+
+    async def _ensure_connection(self) -> None:
+        if self._connection is None:
+            await self.initialize()
+
+    async def _create_tables(self) -> None:
+        assert self._connection is not None
+        await self._connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS message_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                username TEXT,
+                message_text TEXT,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        await self._connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS user_stats (
+                user_id INTEGER PRIMARY KEY,
+                username TEXT,
+                total_messages INTEGER NOT NULL DEFAULT 0,
+                karma INTEGER NOT NULL DEFAULT 0,
+                first_message_at TEXT,
+                last_message_at TEXT,
+                last_chat_id INTEGER
+            )
+            """
+        )
+        await self._connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS chat_stats (
+                chat_id INTEGER PRIMARY KEY,
+                title TEXT,
+                total_messages INTEGER NOT NULL DEFAULT 0,
+                unique_users INTEGER NOT NULL DEFAULT 0,
+                first_message_at TEXT,
+                last_message_at TEXT
+            )
+            """
+        )
+        await self._connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS chat_user_stats (
+                chat_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                total_messages INTEGER NOT NULL DEFAULT 0,
+                last_message_at TEXT,
+                PRIMARY KEY(chat_id, user_id)
+            )
+            """
+        )
+        await self._connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_message_logs_chat ON message_logs(chat_id, created_at)"
+        )
+        await self._connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_user_stats_karma ON user_stats(karma DESC)"
+        )
+        await self._connection.commit()
+
+    async def _determine_rank(self, user_id: int) -> Optional[int]:
+        cursor = await self._connection.execute(
+            "SELECT user_id FROM user_stats ORDER BY karma DESC, total_messages DESC",
+        )
+        rows = await cursor.fetchall()
+        for index, row in enumerate(rows, start=1):
+            if row["user_id"] == user_id:
+                return index
+        return None
+
+    def _determine_level(self, karma: int) -> Dict[str, object]:
+        thresholds = [
+            (0, "Новичок", "🌱"),
+            (25, "Участник", "🧭"),
+            (75, "Активист", "🔥"),
+            (150, "Ветеран", "🛡️"),
+            (300, "Легенда", "👑"),
+        ]
+        current = thresholds[0]
+        for threshold in thresholds:
+            if karma >= threshold[0]:
+                current = threshold
+            else:
+                break
+        return {"name": current[1], "emoji": current[2], "threshold": current[0]}
+
+    def _calculate_karma_delta(self, message_text: str) -> int:
+        base = 1
+        length_bonus = 1 if len(message_text) > 120 else 0
+        question_bonus = 1 if "?" in message_text else 0
+        return base + length_bonus + question_bonus
 
 
 __all__ = ["AnalyticsService"]
